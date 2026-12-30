@@ -97,6 +97,32 @@ The same usage is re-priced on every plan in the pricing catalog (`backend/app/p
 
 Every endpoint except `/ingest`, `/pricing/catalog` and `/status` needs an `X-Team-Id` header (the frontend generates one per browser).
 
+## Architecture
+
+```
+ Browser (React + TypeScript, Vite)          X-Team-Id header on every call
+   CompareFlow → BillReport → ComparisonView
+          │
+          ▼
+ FastAPI (backend/app)
+   bills.py ─────────── quota (2 free analyses/team), bills, manual compares, switches
+     │
+     ├─ parsers/ ─────── chatgpt_enterprise · copilot_export · cursor_jsonl
+     │                    each vendor format → one AIUsageEvent shape
+     ├─ ingest.py ────── dedup_key upsert, late-cost backfill, batched lookups
+     │     ├─ drift_detector.py ─── flags missing/renamed vendor fields
+     │     └─ identity_resolver.py ─ links people across tools only with proof
+     ├─ bill_analysis.py ─ spend/month, seats, underused seats, overlap, confidence
+     └─ simulator.py ──── re-prices usage on every plan in pricing/catalog.json,
+                          picks a like-for-like recommendation, sanity checks
+          │
+          ▼
+ PostgreSQL (Neon) via SQLModel   tables: AIUsageEvent, Identity, IdentityEdge, Team,
+                                  Bill, BillEvent, ManualCompare, SwitchDecision
+```
+
+A request for a new bill flows: upload → parser → ingest (dedup, backfill, drift, identity) → stored events → bill analysis → re-pricing and recommendation → JSON report. Savings for "I switched" are recomputed on the server from the stored report, never taken from the browser.
+
 ## Under the hood
 
 Usage and cost data arrive from each vendor in its own format and billing cadence. The ingest pipeline turns that into one trustworthy set of events:
@@ -163,12 +189,13 @@ Create `backend/.env`:
 DATABASE_URL=postgresql://<your-neon-connection-string>
 ```
 
-Run the API (docs at `http://localhost:8000/docs`) and the tests:
+Run the API (docs at `http://localhost:8000/docs`):
 
 ```bash
 uvicorn app.main:app --reload --port 8000
-pytest
 ```
+
+To run the tests, see [Testing](#testing).
 
 ### Frontend
 
@@ -178,6 +205,25 @@ npm install
 echo "VITE_API_BASE_URL=http://localhost:8000" > .env
 npm run dev                     # http://localhost:5173
 ```
+
+## Testing
+
+The backend has 28 pytest cases. They run against a throwaway SQLite database that `tests/conftest.py` creates, so you don't need Postgres, a `.env` file or network access.
+
+```bash
+cd backend
+python -m venv venv && source venv/bin/activate   # Windows: venv\Scripts\activate
+pip install -r requirements.txt pytest httpx
+pytest -v
+```
+
+| File | What it covers |
+|---|---|
+| `tests/test_replay.py` | Each vendor parser against its fixture: every event has a dedup key, a user, a timestamp and integer tokens, and the full output matches the saved snapshot in `tests/fixtures/<vendor>/expected_output.json`. A fix to one parser can't silently change another's output. |
+| `tests/test_compare.py` | Bill report totals and findings, same-category recommendations, minimum-seat pricing, list-price estimates for seat plans, low-confidence and implausible-price flags. |
+| `tests/test_bills_api.py` | The HTTP API end to end: free quota then `402`, samples don't use quota, team isolation for bills, metrics and switches, bad files and bad team IDs, server-computed savings. |
+
+When a vendor's export format changes on purpose, update that vendor's `expected_output.json` in the same commit, so the snapshot diff shows exactly what changed.
 
 ## What I'd build next
 
